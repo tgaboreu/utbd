@@ -8,7 +8,7 @@ tones, the 100 Hz BCD time code and a spoken time announcement.
 
 **Service:** [time.tgabor.eu](https://time.tgabor.eu)  
 **Contact:** `info@tgabor.eu`  
-**Version:** 2.0.0
+**Version:** 2.0.1
 
 This is an independent service and is not operated by or affiliated
 with NIST.  It reproduces the broadcast *format* only; its station

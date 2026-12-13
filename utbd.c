@@ -57,7 +57,7 @@
 /* ------------------------------------------------------------------ */
 /*  Version and defaults                                                */
 /* ------------------------------------------------------------------ */
-#define UTBD_VERSION            "2.0.0"
+#define UTBD_VERSION            "2.0.1"
 #define DEFAULT_CONFIG_FILE     "/etc/utbd/utbd.conf"
 #define DEFAULT_VOICE_DIR       "/usr/local/share/utbd/voice"
 #define DEFAULT_SIP_PORT        5060
