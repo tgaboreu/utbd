@@ -1044,7 +1044,10 @@ static int64_t ts_ns(const struct timespec *t)
  * paced by CLOCK_MONOTONIC; if CLOCK_REALTIME is stepped (NTP, a leap
  * second) the two part.  A difference of up to 50 ms is taken out in
  * the protected zone after a tick, where the signal is silent, so it is
- * inaudible; a larger one is corrected at once.
+ * inaudible: at the frame boundary that falls 5-30 ms into a second the
+ * audio time jumps as far as it can while staying in that zone (each
+ * jump moves the boundaries, so a few seconds take out any difference).
+ * A larger difference is corrected at once.
  */
 static void track_utc(void)
 {
@@ -1066,11 +1069,13 @@ static void track_utc(void)
 
     /* frame boundary within 5-30 ms of a second (not :00) before and after */
     int64_t pos = g.next_tx_utc_ns % 1000000000LL;
-    int64_t to  = pos - err;
     time_t  sec = (time_t)(g.next_tx_utc_ns / 1000000000LL);
-    if (sec % 60 != 0 && pos >= 5000000LL && pos < 30000000LL &&
-        to >= 5000000LL && to < 30000000LL)
-        g.next_tx_utc_ns -= err;
+    if (sec % 60 == 0 || pos < 5000000LL || pos >= 30000000LL)
+        return;
+    int64_t to = pos - err;
+    if (to < 5000000LL)   to = 5000000LL;
+    if (to >= 30000000LL) to = 30000000LL - 1;
+    g.next_tx_utc_ns -= pos - to;
 }
 
 static void update_status(void)

@@ -70,7 +70,7 @@ jobs:
           sudo make -C utbd install-service > /dev/null
           printf '%s\n' "allow = 127.0.0.1" "local_ip = 127.0.0.1" "sip_port = 5375" |
               sudo tee /etc/utbd/utbd.conf > /dev/null
-          sudo systemctl start utbd
+          sudo systemctl start utbd || { sudo journalctl -u utbd --no-pager | tail -n 30; exit 1; }
           systemctl is-active utbd
           python3 utbd/tests/sipsim.py call sip:time@127.0.0.1:5375 5 "$RUNNER_TEMP/rec.wav"
           python3 utbd/tests/ticks.py "$RUNNER_TEMP/rec.wav" 1-4
