@@ -31,9 +31,9 @@ jobs:
             echo "$repo: $(git -C "$repo" rev-parse --abbrev-ref HEAD) $(git -C "$repo" rev-parse --short HEAD)"
           done
 
-      - name: sip.c and sip.h are identical in actsd, actsc and utbd
+      - name: Shared files are identical in actsd, actsc and utbd
         run: |
-          for f in sip.c sip.h; do
+          for f in sip.c sip.h sdnotify.h tests/sipsim.py; do
             cmp utbd/$f actsd/$f && cmp utbd/$f actsc/$f
           done
 
@@ -48,8 +48,10 @@ jobs:
       - name: Lint shell scripts
         run: shellcheck -S warning utbd/gen-voice.sh
 
-      - name: Signal tests
-        run: make -C utbd check
+      # Includes a real SIP call; on this throwaway runner the system
+      # clock is also stepped during the call (CLOCK_STEP_TEST)
+      - name: Signal and call tests
+        run: CLOCK_STEP_TEST=1 make -C utbd check
 
       # gen-voice.sh with espeak-ng and sox; utbd must accept every file
       - name: Voice generation
@@ -61,3 +63,18 @@ jobs:
                 --voice-dir "voice-$st" | tee "$st.log"
             if grep WARN "$st.log"; then exit 1; fi
           done
+
+      # The installed unit: hardening, Type=notify + watchdog, status
+      - name: Installed systemd service
+        run: |
+          sudo make -C utbd install-service > /dev/null
+          printf '%s\n' "allow = 127.0.0.1" "local_ip = 127.0.0.1" "sip_port = 5375" |
+              sudo tee /etc/utbd/utbd.conf > /dev/null
+          sudo systemctl start utbd
+          systemctl is-active utbd
+          python3 utbd/tests/sipsim.py call sip:time@127.0.0.1:5375 5 "$RUNNER_TEMP/rec.wav"
+          python3 utbd/tests/ticks.py "$RUNNER_TEMP/rec.wav" 1-4
+          systemctl is-active utbd
+          systemctl show -p StatusText -p WatchdogUSec utbd | tee "$RUNNER_TEMP/show"
+          grep -q "1 served" "$RUNNER_TEMP/show"
+          sudo systemctl stop utbd

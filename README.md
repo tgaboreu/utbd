@@ -8,7 +8,7 @@ tones, the 100 Hz BCD time code and a spoken time announcement.
 
 **Service:** [time.tgabor.eu](https://time.tgabor.eu)  
 **Contact:** `info@tgabor.eu`  
-**Version:** 2.0.1
+**Version:** 2.1.0
 
 This is an independent service and is not operated by or affiliated
 with NIST.  It reproduces the broadcast *format* only; its station
@@ -56,7 +56,13 @@ The announcement says *"At the tone, H hours, M minutes, Coordinated
 Universal Time."*  The minute marker that follows is "the tone".
 
 Relative levels follow the station modulation: ticks and markers
-100 %, voice 75 %, tones and time code 50 %.
+100 %, voice 75 %, tones and time code 50 %.  Time code, tones and
+voice fade in and out over 2 ms at the edges of the protected zones,
+so they switch without clicks.
+
+utbd keeps the signal on UTC while calls are active: if the system
+clock is stepped (NTP, a leap second), a difference of up to 50 ms is
+taken out silently in a protected zone, a larger one at once.
 
 ### 100 Hz time code
 
@@ -130,6 +136,10 @@ sudo systemctl enable --now utbd
 journalctl -fu utbd
 ```
 
+`systemctl status utbd` shows the registration and call counts, and
+the unit's watchdog restarts utbd if its main loop ever stops.  A
+failed registration is retried (after 10 s, doubling to 5 minutes).
+
 ### Voice files
 
 The announcement is assembled from WAV files in `voice_dir`:
@@ -161,8 +171,14 @@ ffmpeg required).  Up to about −3 the words stay as clear as the
 original.
 
 Recordings of a human voice saved under the same names sound best.
-Any sample rate works: utbd band-limits and resamples the files to
-8 kHz, and trims the silence TTS engines add around each word.
+Any sample rate works.  utbd prepares every file for the telephone
+band when it loads it: it resamples it to 8 kHz, filters out the
+energy below 250 Hz (most of a voice's energy, which telephones
+discard anyway), trims the silence TTS engines add around each word
+(keeping 30 ms before and 60 ms after the speech, with short fades)
+and levels the loudness, so that words recorded separately sound
+equally loud together.  `utbd --export-voice DIR` writes the clips as
+utbd plays them, e.g. for a web page.
 
 Neural TTS sometimes adds stray syllables or noise to a bare word.
 utbd warns at startup about any single-word file longer than one
@@ -192,6 +208,7 @@ options override the file.
 | `advance_ms` | 0 | Send the signal early to offset path delay |
 | `max_calls` | 8 | Simultaneous listeners |
 | `max_call_sec` | 180 | Call length limit |
+| `time_code` | yes | Send the 100 Hz time code (`no`: voice and tones only) |
 
 Either `registrar` or `allow` must be set.
 

@@ -8,7 +8,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+# The main loop pings the watchdog; a hung daemon is restarted
+WatchdogSec=60s
 ExecStart=/usr/local/sbin/utbd --config /etc/utbd/utbd.conf
 Restart=on-failure
 RestartSec=10s
@@ -46,7 +49,7 @@ RemoveIPC=true
 # Network: utbd only talks to its PBX / provider.  It rejects calls
 # from addresses outside 'allow'; to drop all other traffic before it
 # reaches the SIP stack, set the PBX address(es):
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 #IPAddressDeny=any
 #IPAddressAllow=192.168.1.100
 

@@ -35,6 +35,20 @@ def check(cond, what):
         print("FAIL " + what)
 
 
+def run_utbd(utbd, workdir, args, config=""):
+    conf = os.path.join(workdir, "utbd.conf")
+    with open(conf, "w") as f:
+        f.write(config)
+    return subprocess.run([utbd, "-c", conf] + args, capture_output=True, text=True,
+                          check=True).stdout
+
+
+def read_wav(path):
+    with wave.open(path) as w:
+        n = w.getnframes()
+        return [v / 32768 for v in struct.unpack("<%dh" % n, w.readframes(n))], w.getframerate()
+
+
 def render(utbd, workdir, start, seconds, config="", station="wwv", voice_dir=None):
     conf = os.path.join(workdir, "utbd.conf")
     with open(conf, "w") as f:
@@ -133,10 +147,16 @@ def check_ticks(x, base, label, tick_hz, doubled=()):
           % ("" if not bad_quiet else " (not in seconds %s)" % bad_quiet))
 
 
-def write_wav(path, seconds, freq=300):
-    n = int(seconds * 16000)
-    data = b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * freq * i / 16000)))
-                    for i in range(n))
+def write_wav(path, seconds, freq=300, amp=12000, pad=0.0, freq2=None):
+    n, p = int(seconds * 16000), int(pad * 16000)
+    def v(i):
+        if i < p or i >= p + n:
+            return 0
+        x = math.sin(2 * math.pi * freq * i / 16000)
+        if freq2:
+            x = (x + math.sin(2 * math.pi * freq2 * i / 16000)) / 2
+        return int(amp * x)
+    data = b"".join(struct.pack("<h", v(i)) for i in range(n + 2 * p))
     with wave.open(path, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
@@ -198,6 +218,54 @@ def main():
         warned = [line for line in log.splitlines() if "WARN" in line]
         check(len(warned) == 1 and "12.wav" in warned[0],
               "voice: an overlong single word (12.wav) is reported, phrases are not")
+
+        # --- Voice processing, seen through --export-voice ---
+        # "hour": 100 Hz + 1000 Hz with 0.3 s of silence around it;
+        # "hours": the same, 20 dB quieter
+        write_wav(os.path.join(vdir, "hour.wav"), 0.4, 100, 12000, 0.3, 1000)
+        write_wav(os.path.join(vdir, "hours.wav"), 0.4, 100, 1200, 0.3, 1000)
+        # "minute": a quiet 1000 Hz tone with a loud click every 50 ms
+        # (peaky, like plosives): the limiter must not turn it all down
+        n = 16000 * 4 // 10
+        data = [int(1500 * math.sin(2 * math.pi * 1000 * i / 16000)) +
+                (30000 if i % 800 == 0 else 0) for i in range(n)]
+        with wave.open(os.path.join(vdir, "minute.wav"), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+            w.writeframes(struct.pack("<%dh" % n, *[max(-32768, min(32767, v)) for v in data]))
+        edir = os.path.join(tmp, "export")
+        os.mkdir(edir)
+        run_utbd(utbd, tmp, ["--voice-dir", vdir, "--export-voice", edir])
+        a, _ = read_wav(os.path.join(edir, "hour.wav"))
+        b, _ = read_wav(os.path.join(edir, "hours.wav"))
+        mid = len(a) // 2
+        lo, hi = amp(a, mid - 400, 800, 100), amp(a, mid - 400, 800, 1000)
+        check(lo < 0.25 * hi, "voice: high-pass, 100 Hz %.1f dB below 1000 Hz"
+              % (20 * math.log10(lo / hi)))
+        check(abs(len(a) / RATE - 0.49) < 0.03,
+              "voice: silence trimmed with 30/60 ms margins (%.3f s)" % (len(a) / RATE))
+        la, lb = rms(a, mid - 800, 1600), rms(b, mid - 800, 1600)
+        check(abs(20 * math.log10(la / lb)) < 1,
+              "voice: loudness levelled (%.1f dB apart, was 20 dB)" % (20 * math.log10(la / lb)))
+        check(max(abs(v) for v in a[:40]) < 0.01 and max(abs(v) for v in a[-40:]) < 0.01,
+              "voice: clip starts and ends silent")
+        c, _ = read_wav(os.path.join(edir, "minute.wav"))
+        lc = rms(c, len(c) // 2 - 800, 1600)
+        check(abs(20 * math.log10(la / lc)) < 1.5 and max(abs(v) for v in c) <= 1.0,
+              "voice: a peaky clip is limited, not turned down (%.1f dB from the others, peak %.2f)"
+              % (20 * math.log10(la / lc), max(abs(v) for v in c)))
+
+        # --- No clicks: the 440 Hz minute fades at the protected zones ---
+        x, _ = render(utbd, tmp, "2026-06-15 13:02", 60)
+        jump = max(abs(x[i] - x[i - 1]) for s in range(2, 44)
+                   for i in list(range(s * SEC + ms(26), s * SEC + ms(40))) +
+                   list(range(s * SEC + ms(980), s * SEC + ms(995))))
+        check(amp(x, 10 * SEC + ms(100), ms(800), 440) > 0.3,
+              "WWV 13:02: 440 Hz tone")
+        check(jump < 0.16, "WWV 13:02: no clicks at the protected zones (largest step %.3f)" % jump)
+
+        # --- time_code = no ---
+        x, _ = render(utbd, tmp, "2026-06-15 13:03", 2, config="time_code = no\n")
+        check(amp(x, SEC + ms(40), ms(140), 100) < 0.005, "time_code = no: no 100 Hz code")
 
     print("\n%s" % ("all tests passed" if not failures else "%d test(s) FAILED" % failures))
     sys.exit(1 if failures else 0)

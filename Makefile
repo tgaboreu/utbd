@@ -45,12 +45,13 @@ LDFLAGS = $(SOFIA_LIBS) $(SPANDSP_LIBS) -lpthread -lm -pie -Wl,-z,relro -Wl,-z,n
 
 all: utbd
 
-utbd: utbd.c sip.c sip.h
+utbd: utbd.c sip.c sip.h sdnotify.h
 	$(CC) $(CFLAGS) -o $@ utbd.c sip.c $(LDFLAGS)
 
 # Render known minutes and decode them (Python 3, standard library)
 check: utbd
 	python3 tests/test_render.py ./utbd
+	tests/call_test.sh ./utbd
 
 voice:
 	./gen-voice.sh voice $(STATION)

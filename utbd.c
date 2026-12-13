@@ -53,11 +53,12 @@
 #include <spandsp.h>
 
 #include "sip.h"
+#include "sdnotify.h"
 
 /* ------------------------------------------------------------------ */
 /*  Version and defaults                                                */
 /* ------------------------------------------------------------------ */
-#define UTBD_VERSION            "2.0.1"
+#define UTBD_VERSION            "2.1.0"
 #define DEFAULT_CONFIG_FILE     "/etc/utbd/utbd.conf"
 #define DEFAULT_VOICE_DIR       "/usr/local/share/utbd/voice"
 #define DEFAULT_SIP_PORT        5060
@@ -89,6 +90,12 @@
 
 #define VOICE_MAX_SAMPLES       (SAMPLE_RATE * 45)
 
+/* Speech RMS of every voice clip after loudness normalisation */
+#define VOICE_RMS               0.18
+
+/* Everything outside the protected zones fades in and out this fast */
+#define RAMP_MS                 2.0
+
 /* ------------------------------------------------------------------ */
 /*  Configuration                                                       */
 /* ------------------------------------------------------------------ */
@@ -111,6 +118,7 @@ typedef struct {
     int         advance_ms;
     int         max_calls;
     int         max_call_sec;
+    int         time_code;      /* 1 = send the 100 Hz time code */
     char        config_file[PATH_MAX];
     int         config_file_required;
 } utbd_config_t;
@@ -166,8 +174,151 @@ static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | 
 static uint16_t rd16(const uint8_t *p) { return p[0] | p[1] << 8; }
 
 /*
- * Load a 16-bit PCM WAV file (any rate, first channel) and resample it
- * to 8 kHz.
+ * Prepare a voice clip for the telephone band:
+ *
+ *   - high-pass at 250 Hz: the band starts at 300 Hz, and the energy
+ *     below it (most of a voice's energy) only costs headroom;
+ *   - trim the silence around the speech (TTS engines pad their output),
+ *     keeping 30 ms before and 60 ms after it so that soft sounds such
+ *     as a final "s" stay, with 5 ms fades at both ends;
+ *   - normalise the loudness: every clip gets the same speech RMS,
+ *     so words recorded separately sound equally loud when they are put
+ *     together; a look-ahead limiter keeps the peaks (plosives) within
+ *     full scale instead of turning the whole word down.
+ */
+#define WIN             (SAMPLE_RATE / 100)         /* 10 ms windows */
+
+/*
+ * Look-ahead limiter: the gain each sample may have (its peak at 0.98),
+ * the minimum of that over +-2 ms, averaged over +-1 ms so that the gain
+ * falls smoothly before a peak, then a 30 ms release.  lim[] gets the
+ * gain (<= 1) to apply on top of 'gain' to x[0..n).
+ */
+static void limiter(const float *x, long n, double gain, float *lim, float *tmp)
+{
+    long   L   = SAMPLE_RATE * 2 / 1000;
+    double rel = 1 - exp(-1.0 / (0.030 * SAMPLE_RATE));
+
+    for (long i = 0; i < n; i++) {
+        double y = fabs(x[i] * gain);
+        tmp[i] = y > 0.98 ? (float)(0.98 / y) : 1.0f;
+    }
+    for (long i = 0; i < n; i++) {
+        float m = 1;
+        for (long j = i - L; j <= i + L; j++)
+            if (j >= 0 && j < n && tmp[j] < m) m = tmp[j];
+        lim[i] = m;
+    }
+    double g = 1;
+    for (long i = 0; i < n; i++) {
+        double avg = 0;
+        long   cnt = 0;
+        for (long j = i - L / 2; j <= i + L / 2; j++)
+            if (j >= 0 && j < n) { avg += lim[j]; cnt++; }
+        avg /= cnt;
+        g = avg < g ? avg : g + (1 - g) * rel;
+        if (g > lim[i]) g = lim[i];
+        tmp[i] = (float)g;
+    }
+    memcpy(lim, tmp, sizeof(float) * n);
+}
+
+/* RMS of x[0..n) * gain * lim over the windows marked active */
+static double active_rms(const float *x, const float *lim, long n, double gain,
+                         const char *active)
+{
+    double sum = 0;
+    long   cnt = 0;
+    for (long i = 0; i + WIN <= n; i += WIN) {
+        if (!active[i / WIN]) continue;
+        for (long k = i; k < i + WIN; k++) {
+            double y = x[k] * gain * (lim ? lim[k] : 1);
+            sum += y * y;
+        }
+        cnt += WIN;
+    }
+    return cnt ? sqrt(sum / cnt) : 0;
+}
+
+static void voice_process(clip_t *c)
+{
+    float *x = c->s;
+    long   n = c->n;
+
+    double w  = tan(M_PI * 250.0 / SAMPLE_RATE);
+    double k  = 1 / (1 + M_SQRT2 * w + w * w);
+    double b0 = k, b1 = -2 * k, b2 = k;
+    double a1 = 2 * (w * w - 1) * k, a2 = (1 - M_SQRT2 * w + w * w) * k;
+    double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (long i = 0; i < n; i++) {
+        double y = b0 * x[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1; x1 = x[i]; y2 = y1; y1 = y;
+        x[i] = (float)y;
+    }
+
+    long nw = n / WIN;
+    if (nw == 0) return;
+    double *rms = malloc(sizeof(double) * nw), top = 0;
+    if (!rms) return;
+    for (long j = 0; j < nw; j++) {
+        double sum = 0;
+        for (long i = j * WIN; i < (j + 1) * WIN; i++) sum += (double)x[i] * x[i];
+        rms[j] = sqrt(sum / WIN);
+        if (rms[j] > top) top = rms[j];
+    }
+    long first = 0, last = nw - 1;
+    while (first < last && rms[first] < top * 0.01) first++;     /* -40 dB */
+    while (last > first && rms[last]  < top * 0.01) last--;
+
+    long a = first * WIN - SAMPLE_RATE * 30 / 1000;
+    long b = (last + 1) * WIN + SAMPLE_RATE * 60 / 1000;
+    if (a < 0) a = 0;
+    if (b > n) b = n;
+    long len = b - a;
+
+    /* speech: the windows within 30 dB of the loudest, counted from a */
+    char  *active = calloc(len / WIN + 1, 1);
+    float *lim    = malloc(sizeof(float) * len * 2);
+    if (!active || !lim) {
+        free(rms); free(active); free(lim);
+        return;
+    }
+    for (long i = 0; i + WIN <= len; i += WIN) {
+        double sum = 0;
+        for (long q = a + i; q < a + i + WIN; q++) sum += (double)x[q] * x[q];
+        active[i / WIN] = sqrt(sum / WIN) >= top * 0.0316;
+    }
+    free(rms);
+
+    /* gain to the target speech RMS; the limiter takes some of it back
+       on peaky words, so make it up (a few rounds converge) */
+    double gain = 1;
+    double r = active_rms(x + a, NULL, len, 1, active);
+    if (r > 0) gain = VOICE_RMS / r;
+    for (int round = 0; round < 4; round++) {
+        limiter(x + a, len, gain, lim, lim + len);
+        r = active_rms(x + a, lim, len, gain, active);
+        if (r <= 0 || fabs(20 * log10(VOICE_RMS / r)) < 0.2) break;
+        gain *= VOICE_RMS / r;
+        if (gain > 100) break;
+    }
+    free(active);
+
+    long fade = SAMPLE_RATE * 5 / 1000;
+    for (long i = 0; i < len; i++) {
+        double g = gain * lim[i], end = len - 1 - i;
+        if (i < fade)   g *= 0.5 - 0.5 * cos(M_PI * i / fade);
+        if (end < fade) g *= 0.5 - 0.5 * cos(M_PI * end / fade);
+        double y = x[a + i] * g;
+        x[i] = (float)(y > 1 ? 1 : y < -1 ? -1 : y);
+    }
+    free(lim);
+    c->n = (int)len;
+}
+
+/*
+ * Load a 16-bit PCM WAV file (any rate, first channel), resample it
+ * to 8 kHz and prepare it (voice_process).
  */
 static int load_wav(const char *path, clip_t *c)
 {
@@ -234,7 +385,6 @@ static int load_wav(const char *path, clip_t *c)
     c->s = malloc(sizeof(float) * (out_n + 1));
     if (!c->s) { free(in); return -1; }
 
-    float peak = 1e-6f;
     for (long i = 0; i < out_n; i++) {
         double x  = i / ratio;
         long   k0 = (long)ceil(x - half), k1 = (long)floor(x + half);
@@ -250,21 +400,11 @@ static int load_wav(const char *path, clip_t *c)
             v += in[k] * 2 * fc * sinc * w;
         }
         c->s[i] = (float)v;
-        if (fabsf(c->s[i]) > peak) peak = fabsf(c->s[i]);
     }
-    for (long i = 0; i < out_n; i++)
-        c->s[i] /= peak;
-
-    /* Trim leading and trailing silence (TTS engines pad their output) */
-    long a = 0, b = out_n;
-    while (a < b && fabsf(c->s[a])     < 0.02f) a++;
-    while (b > a && fabsf(c->s[b - 1]) < 0.02f) b--;
-    a = a > 40 ? a - 40 : 0;
-    b = b + 40 < out_n ? b + 40 : out_n;
-    memmove(c->s, c->s + a, sizeof(float) * (b - a));
-
-    c->n = (int)(b - a);
     free(in);
+
+    c->n = (int)out_n;
+    voice_process(c);
     return 0;
 }
 
@@ -495,8 +635,19 @@ static double synth(int64_t t_ns)
     int doubled = (g_cfg.dut1 > 0 && s >= 1 && s <= g_cfg.dut1) ||
                   (g_cfg.dut1 < 0 && s >= 9 && s <= 8 - g_cfg.dut1);
 
-    /* Protected zone: 10 ms before to 25 ms after each 5 ms tick */
-    int quiet = ms >= 990 || ms < (doubled ? 130 : 30) || (s == 0 && ms < 800);
+    /*
+     * Protected zone: 10 ms before to 25 ms after each 5 ms tick (after
+     * the marker in second 0).  Code, tones and voice fade out and in at
+     * its edges; a hard switch would click whenever a tone is not at a
+     * zero crossing there (440 Hz is not).
+     */
+    double open = s == 0 ? 800 : doubled ? 130 : 30;
+    double gate = 0;
+    if (ms >= open && ms < 990) {
+        gate = 1;
+        if (ms < open + RAMP_MS) gate = 0.5 - 0.5 * cos(M_PI * (ms - open) / RAMP_MS);
+        if (ms > 990 - RAMP_MS)  gate = 0.5 - 0.5 * cos(M_PI * (990 - ms) / RAMP_MS);
+    }
 
     if (s == 0) {
         if (ms < 800) v += LEVEL_TICK * sin(2 * M_PI * gen.marker_hz * t);
@@ -507,20 +658,24 @@ static double synth(int64_t t_ns)
             v += LEVEL_TICK * sin(2 * M_PI * gen.tick_hz * (ms - 100) / 1000);
     }
 
-    if (!quiet) {
-        double code = ms < gen.width_ms[s] ? LEVEL_CODE_HIGH : LEVEL_CODE_LOW;
-        v += code * sin(2 * M_PI * 100 * t);
+    if (gate > 0) {
+        double u = 0;
+        if (g_cfg.time_code) {
+            double code = ms < gen.width_ms[s] ? LEVEL_CODE_HIGH : LEVEL_CODE_LOW;
+            u += code * sin(2 * M_PI * 100 * t);
+        }
 
         if (gen.tone && t >= 1.0 && t < 45.0)
-            v += LEVEL_TONE * sin(2 * M_PI * gen.tone * t);
+            u += LEVEL_TONE * sin(2 * M_PI * gen.tone * t);
 
         long i = (long)((t - 1.0) * SAMPLE_RATE);
         if (gen.id_n && i >= 0 && i < gen.id_n)
-            v += LEVEL_VOICE * g_words[W_STATION_ID].s[i];
+            u += LEVEL_VOICE * g_words[W_STATION_ID].s[i];
 
         i = (long)((t - gen.voice_start) * SAMPLE_RATE);
         if (i >= 0 && i < gen.voice_n)
-            v += LEVEL_VOICE * gen.voice[i];
+            u += LEVEL_VOICE * gen.voice[i];
+        v += gate * u;
     }
     return v;
 }
@@ -540,6 +695,35 @@ static void synth_frame(int64_t t_ns, int16_t *pcm, int n)
 /* ------------------------------------------------------------------ */
 static void wr32(FILE *f, uint32_t v) { uint8_t b[4] = { v, v >> 8, v >> 16, v >> 24 }; fwrite(b, 1, 4, f); }
 static void wr16(FILE *f, uint16_t v) { uint8_t b[2] = { v, v >> 8 }; fwrite(b, 1, 2, f); }
+
+static int write_clip(const char *path, const clip_t *c)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    uint32_t n = (uint32_t)c->n;
+    fwrite("RIFF", 1, 4, f); wr32(f, 36 + n * 2); fwrite("WAVEfmt ", 1, 8, f);
+    wr32(f, 16); wr16(f, 1); wr16(f, 1); wr32(f, SAMPLE_RATE);
+    wr32(f, SAMPLE_RATE * 2); wr16(f, 2); wr16(f, 16);
+    fwrite("data", 1, 4, f); wr32(f, n * 2);
+    for (uint32_t i = 0; i < n; i++)
+        wr16(f, (uint16_t)(int16_t)lrintf(c->s[i] * 32767.0f));
+    return fclose(f);
+}
+
+/* --export-voice: the clips as utbd plays them, e.g. for a web page */
+static int export_voice(const char *dir)
+{
+    for (int i = 0; i < W_COUNT; i++) {
+        char path[PATH_MAX + 32];
+        if (!g_words[i].n) continue;
+        snprintf(path, sizeof(path), "%s/%s.wav", dir, word_file[i]);
+        if (write_clip(path, &g_words[i]) != 0) {
+            fprintf(stderr, "ERROR: cannot write %s: %s\n", path, strerror(errno));
+            return -1;
+        }
+    }
+    return 0;
+}
 
 static int render_wav(const char *path, int seconds, time_t start)
 {
@@ -568,6 +752,25 @@ static int render_wav(const char *path, int seconds, time_t start)
 /* ------------------------------------------------------------------ */
 /*  Config file and command line                                        */
 /* ------------------------------------------------------------------ */
+/* A whole decimal number, or -1 */
+static int parse_int(const char *val, int *out)
+{
+    char *end;
+    errno = 0;
+    long v = strtol(val, &end, 10);
+    if (end == val || *end || errno || v < INT_MIN || v > INT_MAX) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static int parse_bool(const char *val, int *out)
+{
+    if (!strcmp(val, "yes") || !strcmp(val, "true") || !strcmp(val, "1")) *out = 1;
+    else if (!strcmp(val, "no") || !strcmp(val, "false") || !strcmp(val, "0")) *out = 0;
+    else return -1;
+    return 0;
+}
+
 static int set_option(utbd_config_t *cfg, const char *key, const char *val)
 {
     if      (!strcmp(key, "registrar")) snprintf(cfg->registrar, sizeof(cfg->registrar), "%s", val);
@@ -576,17 +779,19 @@ static int set_option(utbd_config_t *cfg, const char *key, const char *val)
     else if (!strcmp(key, "allow"))     snprintf(cfg->allow, sizeof(cfg->allow), "%s", val);
     else if (!strcmp(key, "local_ip"))  snprintf(cfg->local_ip, sizeof(cfg->local_ip), "%s", val);
     else if (!strcmp(key, "public_ip")) snprintf(cfg->public_ip, sizeof(cfg->public_ip), "%s", val);
-    else if (!strcmp(key, "sip_port"))  cfg->sip_port = atoi(val);
+    else if (!strcmp(key, "sip_port"))  return parse_int(val, &cfg->sip_port);
     else if (!strcmp(key, "rtp_ports")) {
-        if (sscanf(val, "%d-%d", &cfg->rtp_min, &cfg->rtp_max) != 2) return -1;
+        char dash;
+        if (sscanf(val, "%d-%d%c", &cfg->rtp_min, &cfg->rtp_max, &dash) != 2) return -1;
     } else if (!strcmp(key, "host") || !strcmp(key, "port") ||
                !strcmp(key, "peername") || !strcmp(key, "secret"))
         return -3;      /* IAX2 setting from 1.x */
     else if (!strcmp(key, "voice_dir")) snprintf(cfg->voice_dir, sizeof(cfg->voice_dir), "%s", val);
-    else if (!strcmp(key, "dut1"))      cfg->dut1 = atoi(val);
-    else if (!strcmp(key, "advance_ms"))   cfg->advance_ms   = atoi(val);
-    else if (!strcmp(key, "max_calls"))    cfg->max_calls    = atoi(val);
-    else if (!strcmp(key, "max_call_sec")) cfg->max_call_sec = atoi(val);
+    else if (!strcmp(key, "dut1"))         return parse_int(val, &cfg->dut1);
+    else if (!strcmp(key, "advance_ms"))   return parse_int(val, &cfg->advance_ms);
+    else if (!strcmp(key, "max_calls"))    return parse_int(val, &cfg->max_calls);
+    else if (!strcmp(key, "max_call_sec")) return parse_int(val, &cfg->max_call_sec);
+    else if (!strcmp(key, "time_code"))    return parse_bool(val, &cfg->time_code);
     else if (!strcmp(key, "station")) {
         if      (!strcmp(val, "wwv"))  cfg->station = STATION_WWV;
         else if (!strcmp(val, "wwvh")) cfg->station = STATION_WWVH;
@@ -618,6 +823,12 @@ static int config_parse(utbd_config_t *cfg)
     int  lineno = 0;
     while (fgets(line, sizeof(line), f)) {
         lineno++;
+        if (!strchr(line, '\n') && !feof(f)) {
+            fprintf(stderr, "ERROR: %s:%d: line longer than %d characters\n",
+                    cfg->config_file, lineno, (int)sizeof(line) - 2);
+            fclose(f);
+            return -1;
+        }
         line[strcspn(line, "\r\n")] = '\0';
 
         char *p = line;
@@ -678,17 +889,21 @@ static void print_help(const char *prog)
         "  -d, --duration=SECS      Length of --render output (default: 120)\n"
         "  -t, --start=TIME         --render start, \"YYYY-MM-DD HH:MM\" UTC\n"
         "                           (default: the current minute)\n"
+        "  -E, --export-voice=DIR   Write the voice clips as utbd plays them\n"
+        "                           (band-limited, trimmed, levelled) and exit\n"
         "  -h, --help               This help\n"
         "  -V, --version            Version\n"
         "\n"
         "All configuration file keys: registrar, username, password, allow,\n"
         "local_ip, public_ip, sip_port, rtp_ports, station, voice_dir, dut1,\n"
-        "dst (eu|us|none), advance_ms, max_calls, max_call_sec.\n"
+        "dst (eu|us|none), advance_ms, max_calls, max_call_sec,\n"
+        "time_code (yes|no).\n"
         "\n",
         prog, DEFAULT_CONFIG_FILE, DEFAULT_SIP_PORT, DEFAULT_VOICE_DIR);
 }
 
 static char g_render_file[PATH_MAX];
+static char g_export_dir[PATH_MAX];
 static int  g_render_seconds = 120;
 static time_t g_render_start;
 
@@ -706,13 +921,14 @@ static int cli_parse(int argc, char *argv[], utbd_config_t *cfg)
         { "render",    required_argument, NULL, 'r' },
         { "duration",  required_argument, NULL, 'd' },
         { "start",     required_argument, NULL, 't' },
+        { "export-voice", required_argument, NULL, 'E' },
         { "help",      no_argument,       NULL, 'h' },
         { "version",   no_argument,       NULL, 'V' },
         { NULL, 0, NULL, 0 }
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "c:R:u:w:a:p:S:v:r:d:t:hV", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:R:u:w:a:p:S:v:r:d:t:E:hV", opts, NULL)) != -1) {
         int rc = 0;
         switch (opt) {
             case 'c':
@@ -721,13 +937,21 @@ static int cli_parse(int argc, char *argv[], utbd_config_t *cfg)
                 break;
             case 'R': rc = set_option(cfg, "registrar", optarg); break;
             case 'u': rc = set_option(cfg, "username",  optarg); break;
-            case 'w': rc = set_option(cfg, "password",  optarg); break;
+            case 'w': {
+                static int warned;
+                if (!warned++)
+                    fprintf(stderr, "WARNING: a password on the command line is visible "
+                            "to other users (ps); put it in the configuration file\n");
+                rc = set_option(cfg, "password", optarg);
+                break;
+            }
+            case 'E': snprintf(g_export_dir, sizeof(g_export_dir), "%s", optarg); break;
             case 'a': rc = set_option(cfg, "allow",     optarg); break;
             case 'p': rc = set_option(cfg, "sip_port",  optarg); break;
             case 'S': rc = set_option(cfg, "station",   optarg); break;
             case 'v': rc = set_option(cfg, "voice_dir", optarg); break;
             case 'r': snprintf(g_render_file, sizeof(g_render_file), "%s", optarg); break;
-            case 'd': g_render_seconds = atoi(optarg); break;
+            case 'd': rc = parse_int(optarg, &g_render_seconds) < 0 || g_render_seconds < 1 ? -1 : 0; break;
             case 't': {
                 struct tm tm = { 0 };
                 if (sscanf(optarg, "%d-%d-%d %d:%d", &tm.tm_year, &tm.tm_mon,
@@ -807,7 +1031,58 @@ static struct {
     int                 ncalls;
     struct timespec     next_tx;        /* CLOCK_MONOTONIC */
     int64_t             next_tx_utc_ns; /* audio time of the next frame */
+    unsigned long       calls_served;
 } g;
+
+static int64_t ts_ns(const struct timespec *t)
+{
+    return (int64_t)t->tv_sec * 1000000000LL + t->tv_nsec;
+}
+
+/*
+ * Keep the audio time on UTC while calls are active.  The frames are
+ * paced by CLOCK_MONOTONIC; if CLOCK_REALTIME is stepped (NTP, a leap
+ * second) the two part.  A difference of up to 50 ms is taken out in
+ * the protected zone after a tick, where the signal is silent, so it is
+ * inaudible; a larger one is corrected at once.
+ */
+static void track_utc(void)
+{
+    struct timespec mono, rt;
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    clock_gettime(CLOCK_REALTIME, &rt);
+
+    /* the time this frame should carry, from its scheduled send time */
+    int64_t late = ts_ns(&mono) - ts_ns(&g.next_tx);
+    int64_t want = ts_ns(&rt) - late + (int64_t)g_cfg.advance_ms * 1000000LL;
+    int64_t err  = g.next_tx_utc_ns - want;
+    if (llabs(err) < 1000000LL) return;
+
+    if (llabs(err) > 50000000LL) {
+        LOG("Clock step of %+lld ms: audio realigned with UTC", (long long)(-err / 1000000));
+        g.next_tx_utc_ns = want;
+        return;
+    }
+
+    /* frame boundary within 5-30 ms of a second (not :00) before and after */
+    int64_t pos = g.next_tx_utc_ns % 1000000000LL;
+    int64_t to  = pos - err;
+    time_t  sec = (time_t)(g.next_tx_utc_ns / 1000000000LL);
+    if (sec % 60 != 0 && pos >= 5000000LL && pos < 30000000LL &&
+        to >= 5000000LL && to < 30000000LL)
+        g.next_tx_utc_ns -= err;
+}
+
+static void update_status(void)
+{
+    char st[200];
+    int reg = sip_registration_state();
+    snprintf(st, sizeof(st), "%s; %d call%s active, %lu served",
+             reg == 1 ? "registered" : reg == 0 ? "NOT registered (retrying)" :
+             g_cfg.registrar[0] ? "registering" : "direct calls only",
+             g.ncalls, g.ncalls == 1 ? "" : "s", g.calls_served);
+    sdn_status(st);
+}
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -869,6 +1144,7 @@ static int on_sip_incoming(sip_call_t *c, const char *caller)
     g.calls[g.ncalls].call  = c;
     g.calls[g.ncalls].start = time(NULL);
     g.ncalls++;
+    g.calls_served++;
     LOG("Call from %s answered, %d active", caller, g.ncalls);
     return 0;
 }
@@ -884,6 +1160,7 @@ static void send_frame(void)
 {
     int16_t pcm[FRAME_SAMPLES];
 
+    track_utc();
     synth_frame(g.next_tx_utc_ns, pcm, FRAME_SAMPLES);
     for (int i = 0; i < g.ncalls; i++)
         sip_send_audio(g.calls[i].call, pcm, FRAME_SAMPLES);
@@ -907,8 +1184,24 @@ static void run_daemon(void)
     };
     if (sip_init(&sc, &sh) < 0)
         return;
+    sdn_send("READY=1");
 
+    time_t last_status = 0, last_log = time(NULL);
     while (g_running) {
+        sdn_watchdog();
+        time_t now = time(NULL);
+        if (now != last_status) {
+            last_status = now;
+            update_status();
+        }
+        if (now - last_log >= 3600) {
+            int reg = sip_registration_state();
+            last_log = now;
+            LOG("Status: %s, %d calls active, %lu served since start",
+                reg == 1 ? "registered" : reg == 0 ? "NOT registered" : "no registration",
+                g.ncalls, g.calls_served);
+        }
+
         /* Calls over the time limit */
         for (int i = g.ncalls - 1; i >= 0; i--) {
             if (time(NULL) - g.calls[i].start >= g_cfg.max_call_sec) {
@@ -939,6 +1232,7 @@ static void run_daemon(void)
         sip_poll(wait_ms);
     }
 
+    sdn_send("STOPPING=1");
     sip_shutdown();             /* hangs up and unregisters */
 }
 
@@ -957,6 +1251,7 @@ int main(int argc, char *argv[])
     g_cfg.dst          = DST_EU;
     g_cfg.max_calls    = DEFAULT_MAX_CALLS;
     g_cfg.max_call_sec = DEFAULT_MAX_CALL_SEC;
+    g_cfg.time_code    = 1;
 
     /* First CLI pass finds --config; the second overrides the file */
     if (cli_parse(argc, argv, &g_cfg) < 0) return EXIT_FAILURE;
@@ -964,7 +1259,8 @@ int main(int argc, char *argv[])
     optind = 0;
     if (cli_parse(argc, argv, &g_cfg) < 0) return EXIT_FAILURE;
 
-    if (config_validate(&g_cfg, !g_render_file[0]) < 0) return EXIT_FAILURE;
+    int need_sip = !g_render_file[0] && !g_export_dir[0];
+    if (config_validate(&g_cfg, need_sip) < 0) return EXIT_FAILURE;
 
     LOG("utbd %s starting: station=%s dst=%s dut1=%+d advance=%dms voice=%s",
         UTBD_VERSION, g_cfg.station == STATION_WWV ? "WWV" : "WWVH",
@@ -975,6 +1271,12 @@ int main(int argc, char *argv[])
     if (missing)
         LOG("WARN: %d voice file(s) missing - announcements disabled "
             "(run gen-voice.sh)", missing);
+
+    if (g_export_dir[0]) {
+        if (export_voice(g_export_dir) < 0) return EXIT_FAILURE;
+        LOG("Voice clips written to %s", g_export_dir);
+        return EXIT_SUCCESS;
+    }
 
     if (g_render_file[0]) {
         time_t start = g_render_start ? g_render_start : time(NULL);
@@ -988,6 +1290,7 @@ int main(int argc, char *argv[])
     signal(SIGINT,  sig_handler);
     signal(SIGTERM, sig_handler);
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGHUP,  SIG_IGN);       /* no log files to reopen */
 
     LOG("SIP port %d, RTP %d-%d, registrar %s as %s, allowed callers: %s",
         g_cfg.sip_port, g_cfg.rtp_min, g_cfg.rtp_max,
