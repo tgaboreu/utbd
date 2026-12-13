@@ -2,6 +2,7 @@
 # utbd Makefile — UTC Time Broadcast Daemon
 #
 #   make                  Build
+#   make check            Run the tests
 #   make voice            Generate voice files (PIPER_MODEL=... for Piper)
 #   make install          Install binary, config and voice files
 #   make install-service  Also install and register the systemd unit
@@ -40,12 +41,16 @@ CFLAGS  = -Wall -Wextra -O2 -g $(SOFIA_CFLAGS) $(SPANDSP_CFLAGS) \
           -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE -Wformat=2
 LDFLAGS = $(SOFIA_LIBS) $(SPANDSP_LIBS) -lpthread -lm -pie -Wl,-z,relro -Wl,-z,now
 
-.PHONY: all voice install install-service uninstall clean
+.PHONY: all check voice install install-service uninstall clean
 
 all: utbd
 
 utbd: utbd.c sip.c sip.h
 	$(CC) $(CFLAGS) -o $@ utbd.c sip.c $(LDFLAGS)
+
+# Render known minutes and decode them (Python 3, standard library)
+check: utbd
+	python3 tests/test_render.py ./utbd
 
 voice:
 	./gen-voice.sh voice $(STATION)

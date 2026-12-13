@@ -1,0 +1,63 @@
+# Copyright (C) 2026 Gabor Temesi <info@tgabor.eu>
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: utbd
+          persist-credentials: false
+
+      # The sibling repositories at the same branch if it exists, else main
+      - name: Check out actsd and actsc
+        run: |
+          branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          for repo in actsd actsc; do
+            git clone -q --depth 1 --branch "$branch" "https://github.com/tgaboreu/$repo.git" "$repo" 2>/dev/null ||
+              git clone -q --depth 1 "https://github.com/tgaboreu/$repo.git" "$repo"
+            echo "$repo: $(git -C "$repo" rev-parse --abbrev-ref HEAD) $(git -C "$repo" rev-parse --short HEAD)"
+          done
+
+      - name: sip.c and sip.h are identical in actsd, actsc and utbd
+        run: |
+          for f in sip.c sip.h; do
+            cmp utbd/$f actsd/$f && cmp utbd/$f actsc/$f
+          done
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends pkg-config libspandsp-dev libsofia-sip-ua-dev espeak-ng sox
+
+      - name: Build (warnings are errors)
+        run: make -C utbd CC="gcc -Werror"
+
+      - name: Lint shell scripts
+        run: shellcheck -S warning utbd/gen-voice.sh
+
+      - name: Signal tests
+        run: make -C utbd check
+
+      # gen-voice.sh with espeak-ng and sox; utbd must accept every file
+      - name: Voice generation
+        run: |
+          cd utbd
+          for st in wwv wwvh; do
+            ./gen-voice.sh "voice-$st" "$st"
+            ./utbd -c /dev/null --render "$st.wav" --duration 60 --station "$st" \
+                --voice-dir "voice-$st" | tee "$st.log"
+            if grep WARN "$st.log"; then exit 1; fi
+          done

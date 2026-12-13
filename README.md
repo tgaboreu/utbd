@@ -164,6 +164,11 @@ Recordings of a human voice saved under the same names sound best.
 Any sample rate works: utbd band-limits and resamples the files to
 8 kHz, and trims the silence TTS engines add around each word.
 
+Neural TTS sometimes adds stray syllables or noise to a bare word.
+utbd warns at startup about any single-word file longer than one
+second; listen to it and generate it again (the output varies from
+run to run).  `--render` shows the warnings without a PBX.
+
 ---
 
 ## Configuration
@@ -247,6 +252,12 @@ utbd --render wwv.wav --duration 120 --voice-dir voice -c /dev/null
 utbd --render top.wav --start "2026-10-24 22:59" --duration 180 --station wwvh -c /dev/null
 ```
 
+`make check` renders known minutes and decodes them: ticks and
+protected zones, markers, tones, the 100 Hz time code with the DST
+bits on a changeover day, UT1 doubled ticks and the voice file check
+(Python 3, standard library only).  The GitHub Actions workflow also
+generates voice files with espeak-ng and checks that utbd accepts them.
+
 ---
 
 ## Security
@@ -254,7 +265,8 @@ utbd --render top.wav --start "2026-10-24 22:59" --duration 180 --station wwvh -
 utbd only reads its own audio files and sends audio.  It does not
 interpret anything a caller sends: received RTP is discarded.  It
 accepts calls only from `allow` (by default, the registrar's
-address); others get `403 Forbidden`.  RTP is sent only to the
+addresses, looked up again every 10 seconds while the name does not
+resolve); others get `403 Forbidden`.  RTP is sent only to the
 address negotiated in SDP.  Caller ID is sanitised before logging, and calls are limited
 in number and length.  The systemd unit runs utbd as an unprivileged
 user with a system-call filter and a read-only file system.
