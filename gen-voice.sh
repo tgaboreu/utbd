@@ -32,8 +32,8 @@ OUT=${1:-voice}
 STATION=${2:-wwv}
 
 case "$STATION" in
-    wwv)  ESPEAK_VOICE=${ESPEAK_VOICE:-en-us} ;;
-    wwvh) ESPEAK_VOICE=${ESPEAK_VOICE:-en-us+f2} ;;
+    wwv)  ESPEAK_VOICE=${ESPEAK_VOICE:-en-us};    STATION_SPOKEN="W W V" ;;
+    wwvh) ESPEAK_VOICE=${ESPEAK_VOICE:-en-us+f2}; STATION_SPOKEN="W W V H" ;;
     *)    echo "usage: $0 [OUTPUT_DIR] [wwv|wwvh]" >&2; exit 1 ;;
 esac
 
@@ -72,6 +72,8 @@ say() {     # say FILE TEXT
     elif command -v ffmpeg >/dev/null; then
         # Pitch shift: play at a changed rate, then restore the tempo
         sr=$(ffprobe -v error -show_entries stream=sample_rate -of csv=p=0 "$TMP")
+        # The two numbers from awk are split into $2 and $3 on purpose
+        # shellcheck disable=SC2046
         set -- "$1" $(awk -v p="$PITCH" -v sr="$sr" \
             'BEGIN { k = 2 ^ (p / 12); printf "%d %.6f", sr * k + 0.5, 1 / k }')
         ffmpeg -loglevel error -y -i "$TMP" \
@@ -88,7 +90,7 @@ say hours       "hours,"
 say minute      "minute,"
 say minutes     "minutes,"
 say utc         "Coordinated Universal Time."
-say station_id  "This is the U T C time broadcast service, time dot t gabor dot e u, providing time of day by telephone in the format of the N I S T radio station W W V. This service is not operated by, or affiliated with, N I S T."
+say station_id  "This is the U T C time broadcast service, time dot t gabor dot e u, providing time of day by telephone in the format of the N I S T radio station $STATION_SPOKEN. This service is not operated by, or affiliated with, N I S T."
 
 n=0
 for w in zero one two three four five six seven eight nine ten eleven twelve \

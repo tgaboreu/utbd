@@ -268,6 +268,13 @@ static int load_wav(const char *path, clip_t *c)
     return 0;
 }
 
+/*
+ * A single spoken word lasts well under a second.  Neural TTS sometimes
+ * adds stray syllables or noise to a bare word; such a clip makes the
+ * announcement garbled, so report it.
+ */
+#define WORD_MAX_SAMPLES        (SAMPLE_RATE * 1)
+
 static int load_voice(void)
 {
     int missing = 0;
@@ -277,7 +284,13 @@ static int load_voice(void)
         if (load_wav(path, &g_words[i]) < 0) {
             LOG("WARN: cannot load voice file %s", path);
             missing++;
+            continue;
         }
+        int single_word = i != W_AT_THE_TONE && i != W_UTC && i != W_STATION_ID;
+        if (single_word && g_words[i].n > WORD_MAX_SAMPLES)
+            LOG("WARN: voice file %s is %.2f s long for a single word - "
+                "it probably contains extra sounds; listen to it and "
+                "regenerate it", path, (double)g_words[i].n / SAMPLE_RATE);
     }
     return missing;
 }
