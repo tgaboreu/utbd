@@ -77,4 +77,9 @@ jobs:
           systemctl is-active utbd
           systemctl show -p StatusText -p WatchdogUSec utbd | tee "$RUNNER_TEMP/show"
           grep -q "1 served" "$RUNNER_TEMP/show"
+          # the caller ID is in the call log, not in the journal
+          sudo grep -q "answered: from=<recorder>" /var/log/utbd/calls
+          sudo ls -l /var/log/utbd
+          if sudo journalctl -u utbd --no-pager | grep "recorder"; then exit 1; fi
+          if sudo logrotate -d /etc/logrotate.d/utbd 2>&1 | grep -i "error"; then exit 1; fi
           sudo systemctl stop utbd

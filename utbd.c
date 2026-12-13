@@ -43,6 +43,7 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <signal.h>
 #include <time.h>
 #include <math.h>
@@ -58,9 +59,10 @@
 /* ------------------------------------------------------------------ */
 /*  Version and defaults                                                */
 /* ------------------------------------------------------------------ */
-#define UTBD_VERSION            "2.1.0"
+#define UTBD_VERSION            "2.2.0"
 #define DEFAULT_CONFIG_FILE     "/etc/utbd/utbd.conf"
 #define DEFAULT_VOICE_DIR       "/usr/local/share/utbd/voice"
+#define DEFAULT_CALL_LOG        "/var/log/utbd/calls"
 #define DEFAULT_SIP_PORT        5060
 #define DEFAULT_RTP_MIN         10200
 #define DEFAULT_RTP_MAX         10399
@@ -119,6 +121,7 @@ typedef struct {
     int         max_calls;
     int         max_call_sec;
     int         time_code;      /* 1 = send the 100 Hz time code */
+    char        call_log[PATH_MAX]; /* caller IDs, or "" for none */
     char        config_file[PATH_MAX];
     int         config_file_required;
 } utbd_config_t;
@@ -792,6 +795,8 @@ static int set_option(utbd_config_t *cfg, const char *key, const char *val)
     else if (!strcmp(key, "max_calls"))    return parse_int(val, &cfg->max_calls);
     else if (!strcmp(key, "max_call_sec")) return parse_int(val, &cfg->max_call_sec);
     else if (!strcmp(key, "time_code"))    return parse_bool(val, &cfg->time_code);
+    else if (!strcmp(key, "call_log"))
+        snprintf(cfg->call_log, sizeof(cfg->call_log), "%s", strcmp(val, "none") ? val : "");
     else if (!strcmp(key, "station")) {
         if      (!strcmp(val, "wwv"))  cfg->station = STATION_WWV;
         else if (!strcmp(val, "wwvh")) cfg->station = STATION_WWVH;
@@ -897,7 +902,7 @@ static void print_help(const char *prog)
         "All configuration file keys: registrar, username, password, allow,\n"
         "local_ip, public_ip, sip_port, rtp_ports, station, voice_dir, dut1,\n"
         "dst (eu|us|none), advance_ms, max_calls, max_call_sec,\n"
-        "time_code (yes|no).\n"
+        "time_code (yes|no), call_log (file, or none).\n"
         "\n",
         prog, DEFAULT_CONFIG_FILE, DEFAULT_SIP_PORT, DEFAULT_VOICE_DIR);
 }
@@ -1024,6 +1029,7 @@ static int config_validate(const utbd_config_t *cfg, int need_sip)
 typedef struct {
     sip_call_t *call;
     time_t      start;
+    unsigned long id;
 } call_t;
 
 static struct {
@@ -1117,10 +1123,50 @@ static int find_call(sip_call_t *c)
     return -1;
 }
 
+/*
+ * Caller IDs and caller addresses are personal data: they go only to
+ * this file (kept 12 weeks by contrib/utbd.logrotate), never to stdout,
+ * which ends up in the journal with its own retention.  The journal
+ * names a call by its number (#id).  The file is opened per line, so
+ * logrotate needs no signal.
+ */
+static void call_log(const char *fmt, ...)
+{
+    if (!g_cfg.call_log[0]) return;
+
+    FILE *f = fopen(g_cfg.call_log, "a");
+    if (!f) {
+        const char *err = strerror(errno);
+        static time_t warned;
+        if (time(NULL) - warned >= 3600) {
+            warned = time(NULL);
+            LOG("WARNING: cannot write the call log %s: %s",
+                g_cfg.call_log, err);
+        }
+        return;
+    }
+
+    char ts[32];
+    time_t now = time(NULL);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S UTC", &tm);
+
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(f, "[%s] ", ts);
+    vfprintf(f, fmt, ap);
+    fputc('\n', f);
+    va_end(ap);
+    fclose(f);
+}
+
 static void remove_call(int i, const char *why)
 {
-    LOG("Call ended (%s) after %lds, %d active",
-        why, (long)(time(NULL) - g.calls[i].start), g.ncalls - 1);
+    long secs = (long)(time(NULL) - g.calls[i].start);
+    LOG("Call #%lu ended (%s) after %lds, %d active",
+        g.calls[i].id, why, secs, g.ncalls - 1);
+    call_log("#%lu ended (%s) after %lds", g.calls[i].id, why, secs);
     g.calls[i] = g.calls[--g.ncalls];
 }
 
@@ -1133,8 +1179,8 @@ static void on_sip_log(const char *msg)
 static int on_sip_incoming(sip_call_t *c, const char *caller)
 {
     if (g.ncalls >= g_cfg.max_calls) {
-        LOG("Rejected call from %s: %d calls active", caller, g.ncalls);
-        return 486;
+        LOG("Rejected a call: %d calls active", g.ncalls);
+        return 486;                     /* logged by on_sip_rejected */
     }
 
     if (g.ncalls == 0) {
@@ -1146,12 +1192,20 @@ static int on_sip_incoming(sip_call_t *c, const char *caller)
         g.next_tx_utc_ns = now + (int64_t)g_cfg.advance_ms * 1000000LL;
     }
 
+    g.calls_served++;
     g.calls[g.ncalls].call  = c;
     g.calls[g.ncalls].start = time(NULL);
+    g.calls[g.ncalls].id    = g.calls_served;
     g.ncalls++;
-    g.calls_served++;
-    LOG("Call from %s answered, %d active", caller, g.ncalls);
+    LOG("Call #%lu answered, %d active", g.calls_served, g.ncalls);
+    call_log("#%lu answered: from=%s", g.calls_served, caller);
     return 0;
+}
+
+/* A refused call: who it was goes to the call log only */
+static void on_sip_rejected(const char *caller, int status, const char *why)
+{
+    call_log("Rejected call from %s: %d %s", caller, status, why);
 }
 
 static void on_sip_ended(sip_call_t *c, const char *why)
@@ -1185,6 +1239,7 @@ static void run_daemon(void)
     };
     sip_handlers_t sh = {
         .on_incoming = on_sip_incoming, .on_ended = on_sip_ended,
+        .on_rejected = on_sip_rejected,
         .log = on_sip_log,          /* received audio is not used */
     };
     if (sip_init(&sc, &sh) < 0)
@@ -1257,6 +1312,7 @@ int main(int argc, char *argv[])
     g_cfg.max_calls    = DEFAULT_MAX_CALLS;
     g_cfg.max_call_sec = DEFAULT_MAX_CALL_SEC;
     g_cfg.time_code    = 1;
+    snprintf(g_cfg.call_log, sizeof(g_cfg.call_log), "%s", DEFAULT_CALL_LOG);
 
     /* First CLI pass finds --config; the second overrides the file */
     if (cli_parse(argc, argv, &g_cfg) < 0) return EXIT_FAILURE;
@@ -1295,7 +1351,7 @@ int main(int argc, char *argv[])
     signal(SIGINT,  sig_handler);
     signal(SIGTERM, sig_handler);
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGHUP,  SIG_IGN);       /* no log files to reopen */
+    signal(SIGHUP,  SIG_IGN);       /* the call log is opened per line */
 
     LOG("SIP port %d, RTP %d-%d, registrar %s as %s, allowed callers: %s",
         g_cfg.sip_port, g_cfg.rtp_min, g_cfg.rtp_max,
@@ -1303,6 +1359,15 @@ int main(int argc, char *argv[])
         g_cfg.username[0] ? g_cfg.username : "-",
         g_cfg.allow[0] ? g_cfg.allow : "registrar only");
     LOG("Up to %d calls of %ds", g_cfg.max_calls, g_cfg.max_call_sec);
+    if (g_cfg.call_log[0]) {
+        FILE *f = fopen(g_cfg.call_log, "a");
+        const char *err = f ? NULL : strerror(errno);
+        if (f) fclose(f);
+        LOG("Caller IDs are logged to %s%s%s", g_cfg.call_log,
+            err ? " - WARNING: cannot open it: " : "", err ? err : "");
+    } else {
+        LOG("Caller IDs are not logged (call_log = none)");
+    }
 
     run_daemon();
     LOG("utbd stopped");

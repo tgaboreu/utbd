@@ -28,7 +28,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-printf '%s\n' "allow = 127.0.0.1" "local_ip = 127.0.0.1" "sip_port = 5375" > "$W/utbd.conf"
+printf '%s\n' "allow = 127.0.0.1" "local_ip = 127.0.0.1" "sip_port = 5375" \
+    "call_log = $W/calls" > "$W/utbd.conf"
 "$UTBD" -c "$W/utbd.conf" --voice-dir "$W/none" > "$W/utbd.log" 2>&1 &
 UPID=$!
 sleep 1
@@ -68,8 +69,20 @@ else
     echo "skip clock step test (set CLOCK_STEP_TEST=1 on a throwaway machine)"
 fi
 
-grep -q "Call from <recorder> answered" "$W/utbd.log" && echo "ok   call logged" \
-    || { echo "FAIL call logged"; FAILED=$((FAILED + 1)); }
+# Caller IDs go to the call log only, never to stdout (the journal)
+i=0
+while ! grep -q "#1 ended" "$W/calls" 2>/dev/null && [ $i -lt 30 ]; do i=$((i + 1)); sleep 0.1; done
+if grep -q "#1 answered: from=<recorder> via 127.0.0.1" "$W/calls" &&
+   grep -q "#1 ended (remote hangup)" "$W/calls"; then
+    echo "ok   call log: caller ID, call number and end"
+else
+    echo "FAIL call log"; cat "$W/calls"; FAILED=$((FAILED + 1))
+fi
+if grep -q "Call #1 answered" "$W/utbd.log" && ! grep -q "recorder" "$W/utbd.log"; then
+    echo "ok   journal output names the call by number, without caller ID"
+else
+    echo "FAIL journal output"; cat "$W/utbd.log"; FAILED=$((FAILED + 1))
+fi
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "all tests passed"; else echo "$FAILED test(s) FAILED"; fi

@@ -8,7 +8,7 @@ tones, the 100 Hz BCD time code and a spoken time announcement.
 
 **Service:** [time.tgabor.eu](https://time.tgabor.eu)  
 **Contact:** `info@tgabor.eu`  
-**Version:** 2.1.0
+**Version:** 2.2.0
 
 This is an independent service and is not operated by or affiliated
 with NIST.  It reproduces the broadcast *format* only; its station
@@ -209,6 +209,7 @@ options override the file.
 | `max_calls` | 8 | Simultaneous listeners |
 | `max_call_sec` | 180 | Call length limit |
 | `time_code` | yes | Send the 100 Hz time code (`no`: voice and tones only) |
+| `call_log` | `/var/log/utbd/calls` | Caller IDs of answered and refused calls (`none`: not logged); see [Logging](#logging) |
 
 Either `registrar` or `allow` must be set.
 
@@ -284,9 +285,34 @@ interpret anything a caller sends: received RTP is discarded.  It
 accepts calls only from `allow` (by default, the registrar's
 addresses, looked up again every 10 seconds while the name does not
 resolve); others get `403 Forbidden`.  RTP is sent only to the
-address negotiated in SDP.  Caller ID is sanitised before logging, and calls are limited
+address negotiated in SDP.  Caller ID is sanitised before logging and kept out of the
+journal (see [Logging](#logging)), and calls are limited
 in number and length.  The systemd unit runs utbd as an unprivileged
 user with a system-call filter and a read-only file system.
+
+---
+
+## Logging
+
+utbd logs to stdout, which is the journal under systemd
+(`journalctl -fu utbd`): startup, registration, and one line per
+call by number (`Call #12 answered`, `Call #12 ended`).
+
+Caller IDs (display name and number) and the address a call came from
+are personal data.  They go only to the call log, `call_log`
+(`/var/log/utbd/calls`), for answered and refused calls:
+
+```
+[2026-12-13 10:15:02 UTC] #12 answered: from=John Doe <+36201234567> via 192.0.2.10
+[2026-12-13 10:18:02 UTC] #12 ended (time limit) after 180s
+[2026-12-13 10:20:41 UTC] Rejected call from 203.0.113.5: 403 unauthorised source
+```
+
+`/etc/logrotate.d/utbd` rotates it weekly and deletes it after 12
+weeks, independently of the journal's retention.  If you back up
+`/var/log`, keep those backups no longer, or leave `/var/log/utbd`
+out.  To find a caller's entries (an access or erasure request):
+`sudo zgrep -h '+36201234567' /var/log/utbd/calls*`.
 
 ---
 

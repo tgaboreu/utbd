@@ -34,6 +34,8 @@ BINDIR   = $(PREFIX)/sbin
 DATADIR  = $(PREFIX)/share/utbd
 CONFDIR  = /etc/utbd
 UNITDIR  = /etc/systemd/system
+LOGDIR   = /var/log/utbd
+LOGROTDIR = /etc/logrotate.d
 STATION ?= wwv
 
 CC      = gcc
@@ -62,6 +64,8 @@ install: utbd
 	    --home-dir /nonexistent --shell /usr/sbin/nologin --comment "UTC Time Broadcast Daemon" utbd
 	install -D -m 755 utbd $(DESTDIR)$(BINDIR)/utbd
 	install -d -m 755 $(DESTDIR)$(CONFDIR) $(DESTDIR)$(DATADIR)/voice
+	install -d -m 750 -o utbd -g utbd $(DESTDIR)$(LOGDIR)
+	install -D -m 644 contrib/utbd.logrotate $(DESTDIR)$(LOGROTDIR)/utbd
 	@if [ -f $(DESTDIR)$(CONFDIR)/utbd.conf ]; then \
 	    install -m 640 -g utbd contrib/utbd.conf.sample $(DESTDIR)$(CONFDIR)/utbd.conf.sample; \
 	    echo "Kept existing $(CONFDIR)/utbd.conf"; \
@@ -82,10 +86,10 @@ install-service: install
 
 uninstall:
 	-systemctl disable --now utbd 2>/dev/null
-	rm -f $(DESTDIR)$(BINDIR)/utbd $(DESTDIR)$(UNITDIR)/utbd.service
+	rm -f $(DESTDIR)$(BINDIR)/utbd $(DESTDIR)$(UNITDIR)/utbd.service $(DESTDIR)$(LOGROTDIR)/utbd
 	rm -rf $(DESTDIR)$(DATADIR)
 	-systemctl daemon-reload 2>/dev/null
-	@echo "Kept $(CONFDIR) and the utbd user"
+	@echo "Kept $(CONFDIR), $(LOGDIR) and the utbd user"
 
 clean:
 	rm -f utbd

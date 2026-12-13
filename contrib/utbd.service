@@ -21,8 +21,11 @@ Group=utbd
 UMask=0027
 SyslogIdentifier=utbd
 
-# Filesystem: read-only system, config and voice files only
+# Filesystem: read-only system, config and voice files; writable
+# only the call log directory (caller IDs - not world-readable)
 ProtectSystem=strict
+LogsDirectory=utbd
+LogsDirectoryMode=0750
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true

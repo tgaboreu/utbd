@@ -1,0 +1,19 @@
+# Copyright (C) 2026 Gabor Temesi <info@tgabor.eu>
+# SPDX-License-Identifier: GPL-3.0-or-later
+/var/log/utbd/calls {
+    # Caller IDs are kept at most 12 weeks: the current week and 11
+    # rotated ones.  The files rotate every week, even when empty, so
+    # the oldest is always removed on time (logrotate checks rotate and
+    # maxage only when it rotates).
+    weekly
+    rotate 11
+    maxage 77
+    ifempty
+    compress
+    delaycompress
+    missingok
+    # utbd opens the file for each line: no signal needed
+    create 0640 utbd utbd
+    dateext
+    dateformat -%Y-%m-%d
+}
