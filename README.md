@@ -8,7 +8,7 @@ tones, the 100 Hz BCD time code and a spoken time announcement.
 
 **Service:** [time.tgabor.eu](https://time.tgabor.eu)  
 **Contact:** `info@tgabor.eu`  
-**Version:** 2.2.0
+**Version:** 2.2.1
 
 This is an independent service and is not operated by or affiliated
 with NIST.  It reproduces the broadcast *format* only; its station
@@ -138,7 +138,8 @@ journalctl -fu utbd
 
 `systemctl status utbd` shows the registration and call counts, and
 the unit's watchdog restarts utbd if its main loop ever stops.  A
-failed registration is retried (after 10 s, doubling to 5 minutes).
+failed registration is retried (after 10 s, doubling to 5 minutes), also
+when the network, DNS or the PBX come up only after utbd at boot.
 
 ### Voice files
 
@@ -199,7 +200,7 @@ options override the file.
 | `allow` | the registrar | Who may call in: `any`, or IPv4 addresses / CIDRs |
 | `sip_port` | 5060 | Local SIP port (UDP) |
 | `rtp_ports` | 10200-10399 | RTP port range (UDP), two ports per simultaneous call |
-| `local_ip` | automatic | Local address for SIP and RTP (default: the one that routes to the registrar) |
+| `local_ip` | automatic | Local address for SIP and RTP (default: the one that routes to the registrar; followed if it changes, e.g. when the network comes up late at boot) |
 | `public_ip` | — | Address advertised in SIP and SDP behind NAT |
 | `station` | `wwv` | `wwv` or `wwvh` format |
 | `voice_dir` | `/usr/local/share/utbd/voice` | Voice WAV files |

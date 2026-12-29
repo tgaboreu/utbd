@@ -36,22 +36,23 @@ jobs:
           for f in sip.c sip.h sdnotify.h tests/sipsim.py; do
             cmp utbd/$f actsd/$f && cmp utbd/$f actsc/$f
           done
+          cmp utbd/tests/boot_test.sh actsd/tests/boot_test.sh
 
       - name: Install dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends pkg-config libspandsp-dev libsofia-sip-ua-dev espeak-ng sox
+          sudo apt-get install -y -q --no-install-recommends pkg-config libspandsp-dev libsofia-sip-ua-dev espeak-ng sox faketime
 
       - name: Build (warnings are errors)
         run: make -C utbd CC="gcc -Werror"
 
       - name: Lint shell scripts
-        run: shellcheck -S warning utbd/gen-voice.sh
+        run: shellcheck -S warning utbd/gen-voice.sh utbd/tests/*.sh
 
       # Includes a real SIP call; on this throwaway runner the system
       # clock is also stepped during the call (CLOCK_STEP_TEST)
       - name: Signal and call tests
-        run: CLOCK_STEP_TEST=1 make -C utbd check
+        run: CLOCK_STEP_TEST=1 BOOT_TEST=1 make -C utbd check
 
       # gen-voice.sh with espeak-ng and sox; utbd must accept every file
       - name: Voice generation

@@ -54,6 +54,7 @@ utbd: utbd.c sip.c sip.h sdnotify.h
 check: utbd
 	python3 tests/test_render.py ./utbd
 	tests/call_test.sh ./utbd
+	tests/boot_test.sh ./utbd
 
 voice:
 	./gen-voice.sh voice $(STATION)

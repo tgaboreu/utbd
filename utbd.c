@@ -59,7 +59,7 @@
 /* ------------------------------------------------------------------ */
 /*  Version and defaults                                                */
 /* ------------------------------------------------------------------ */
-#define UTBD_VERSION            "2.2.0"
+#define UTBD_VERSION            "2.2.1"
 #define DEFAULT_CONFIG_FILE     "/etc/utbd/utbd.conf"
 #define DEFAULT_VOICE_DIR       "/usr/local/share/utbd/voice"
 #define DEFAULT_CALL_LOG        "/var/log/utbd/calls"
@@ -1227,7 +1227,7 @@ static void send_frame(void)
     g.next_tx_utc_ns += (int64_t)FRAME_MS * 1000000LL;
 }
 
-static void run_daemon(void)
+static int run_daemon(void)
 {
     sip_config_t sc = {
         .port = g_cfg.sip_port, .registrar = g_cfg.registrar, .do_register = 1,
@@ -1243,7 +1243,7 @@ static void run_daemon(void)
         .log = on_sip_log,          /* received audio is not used */
     };
     if (sip_init(&sc, &sh) < 0)
-        return;
+        return -1;
     sdn_send("READY=1");
 
     time_t last_status = 0, last_log = time(NULL);
@@ -1294,6 +1294,7 @@ static void run_daemon(void)
 
     sdn_send("STOPPING=1");
     sip_shutdown();             /* hangs up and unregisters */
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1369,7 +1370,7 @@ int main(int argc, char *argv[])
         LOG("Caller IDs are not logged (call_log = none)");
     }
 
-    run_daemon();
+    int rc = run_daemon();
     LOG("utbd stopped");
-    return EXIT_SUCCESS;
+    return rc < 0 ? EXIT_FAILURE : EXIT_SUCCESS;    /* systemd restarts it */
 }
